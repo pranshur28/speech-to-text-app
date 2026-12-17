@@ -4,7 +4,7 @@ android {
     namespace = "com.speechtotext.keyboard"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.speechtotext.keyboard"
+        applicationId = "com.speechtotext.keyboard.touchtest"
         minSdk = 26
         targetSdk = 36
         versionCode = 2

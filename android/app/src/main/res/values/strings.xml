@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Speech Keyboard</string>
+    <string name="app_name">Speech Keyboard Touch Test</string>
     <string name="keyboard_language">English (US)</string>
     <string name="mic">Mic</string>
     <string name="stop">Stop</string>
