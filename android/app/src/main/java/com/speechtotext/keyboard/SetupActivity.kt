@@ -19,6 +19,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.*
 
 class SetupActivity : Activity() {
+    private val dictionary by lazy { DictionaryWorker.shared(this) }
     private lateinit var settings: KeyboardSettings
     private lateinit var apiKeyPill: TextView
     private lateinit var micPill: TextView
@@ -76,7 +77,7 @@ class SetupActivity : Activity() {
             setPadding(dp(2), dp(4), dp(2), dp(2))
         })
         body.addView(TextView(this).apply {
-            text = "Matte Graphite keyboard with real-time Deepgram dictation"
+            text = "Custom keyboard with real-time Deepgram dictation"
             textSize = 13.5f
             setTextColor(COLOR_TEXT_MUTED)
             setPadding(dp(2), 0, dp(2), dp(14))
@@ -142,7 +143,7 @@ class SetupActivity : Activity() {
         val keyboardCard = card(body, "Enable & switch keyboard")
         helperText(
             keyboardCard,
-            "Enable Speech Keyboard in Android settings, then select it. Tap 🌐 on the toolbar anytime to switch back.",
+            "Enable Speech Keyboard in Android settings, then select it. Use Android’s keyboard switcher below the keyboard to switch back.",
         )
         val setupActions = horizontalRow(keyboardCard, topMarginDp = 12)
         setupActions.addView(
@@ -158,14 +159,21 @@ class SetupActivity : Activity() {
             equalWeight(),
         )
 
+        addAppearanceCard(body)
+
         // Card 3: Typing, Suggestions & Dictionary
         val typingCard = card(body, "Typing & suggestions")
         addSwitchRow(
             typingCard,
             "Haptic feedback",
-            "Light tap vibration when pressing keys",
+            "Use the phone’s touch feedback for key presses",
             settings.haptics,
         ) { settings.haptics = it }
+        fieldLabel(typingCard, "Tap feel")
+        typingCard.addView(styledSpinner(TapFeel.entries.map { it.title }, settings.tapFeel.ordinal) {
+            settings.tapFeel = TapFeel.entries[it]
+        }, fullWidth(topMarginDp = 6))
+        helperText(typingCard, "Strength varies with the phone’s haptic settings.")
         divider(typingCard)
         addSwitchRow(
             typingCard,
@@ -217,9 +225,12 @@ class SetupActivity : Activity() {
         )
         dictActions.addView(
             pillButton("Clear dictionary", ButtonKind.DANGER) {
-                WordDictionary(this).clearLearned()
-                refreshStatus()
-                Toast.makeText(this, "Cleared local dictionary and shortcuts", Toast.LENGTH_SHORT).show()
+                dictionary.clear {
+                    if (!isDestroyed) {
+                        refreshStatus()
+                        Toast.makeText(this, "Cleared local dictionary and shortcuts", Toast.LENGTH_SHORT).show()
+                    }
+                }
             },
             equalWeight(),
         )
@@ -242,6 +253,56 @@ class SetupActivity : Activity() {
         refreshStatus()
     }
 
+    private fun addAppearanceCard(body: LinearLayout) {
+        val panel = card(body, "Keyboard appearance")
+        val sample = horizontalRow(panel, bottomMarginDp = 10)
+        sample.setPadding(dp(4), dp(5), dp(4), dp(5))
+        val keys = listOf("⇧", "a", "s", "d", "↵").mapIndexed { index, label ->
+            KeyboardKeyView(this).apply {
+                text = label
+                keyStyle = when (index) {
+                    0 -> KeyStyle.MODIFIER
+                    4 -> KeyStyle.ACTION
+                    else -> KeyStyle.LETTER
+                }
+                alternate = listOf(null, "@", "#", "$", null)[index]
+                isClickable = false
+                isLongClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                sample.addView(this, LinearLayout.LayoutParams(0, dp(50), 1f))
+            }
+        }
+        fun preview(theme: KeyboardTheme) {
+            sample.background = roundedBox(theme.tray, theme.tray, 12)
+            keys.forEach { it.theme = theme }
+        }
+        preview(settings.theme)
+        panel.addView(styledSpinner(KeyboardTheme.entries.map { it.title }, settings.theme.ordinal,
+            swatches = KeyboardTheme.entries.map { it.accent }) {
+            val theme = KeyboardTheme.entries[it]
+            settings.theme = theme
+            preview(theme)
+        }, fullWidth(bottomMarginDp = 12))
+        addSwitchRow(panel, "Live waveform", "Show speech levels next to the recording dot", settings.showWaveform) {
+            settings.showWaveform = it
+        }
+        divider(panel)
+        fieldLabel(panel, "Mechanical key sound")
+        helperText(panel, "Slide to zero for silence. Muted in passwords and during dictation.")
+        panel.addView(SeekBar(this).apply {
+            contentDescription = "Mechanical key volume"
+            max = 100
+            progress = settings.clickVolume
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) settings.clickVolume = value
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        }, fullWidth(topMarginDp = 6))
+    }
+
     override fun onResume() {
         super.onResume()
         if (::apiKeyPill.isInitialized) refreshStatus()
@@ -258,18 +319,12 @@ class SetupActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_IMPORT_GBOARD && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
-            try {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    val result = WordDictionary(this).importStream(stream)
-                    refreshStatus()
-                    Toast.makeText(
-                        this,
-                        "Imported ${result.wordsImported} words and ${result.shortcutsImported} shortcuts",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            } catch (_: Exception) {
-                Toast.makeText(this, "Could not read Gboard dictionary file.", Toast.LENGTH_LONG).show()
+            dictionary.importFile(uri) { result ->
+                if (isDestroyed) return@importFile
+                refreshStatus()
+                val message = if (result == null) "Could not read Gboard dictionary file."
+                    else "Imported ${result.wordsImported} words and ${result.shortcutsImported} shortcuts"
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -295,8 +350,9 @@ class SetupActivity : Activity() {
         styleBadge(enabledPill, if (isEnabled) "✓ Keyboard enabled" else "• Enable keyboard", isEnabled)
         styleBadge(activePill, if (isActive) "✓ Active keyboard" else "• Not active", isActive)
 
-        val dict = WordDictionary(this)
-        dictionarySummary.text = "Local dictionary: ${dict.learnedWordCount()} learned words · ${dict.shortcutCount()} shortcuts"
+        dictionary.counts { words, shortcuts ->
+            if (!isDestroyed) dictionarySummary.text = "Local dictionary: $words learned words · $shortcuts shortcuts"
+        }
     }
 
     private enum class ButtonKind { PRIMARY, SECONDARY, DANGER }
@@ -419,15 +475,29 @@ class SetupActivity : Activity() {
         }
     }
 
-    private fun styledSpinner(items: List<String>, selectedIndex: Int, onSelected: (Int) -> Unit): Spinner =
+    private fun styledSpinner(
+        items: List<String>, selectedIndex: Int, swatches: List<Int>? = null, onSelected: (Int) -> Unit,
+    ): Spinner =
         Spinner(this).apply {
             background = roundedBox(COLOR_INPUT, COLOR_BORDER, radiusDp = 12)
             setPadding(dp(10), dp(6), dp(10), dp(6))
             adapter = object : ArrayAdapter<String>(this@SetupActivity, android.R.layout.simple_spinner_dropdown_item, items) {
+                private fun TextView.addSwatch(position: Int) {
+                    val color = swatches?.getOrNull(position) ?: return
+                    val dot = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(color)
+                        setSize(dp(14), dp(14))
+                    }
+                    compoundDrawablePadding = dp(10)
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null)
+                }
+
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
                     (super.getView(position, convertView, parent) as TextView).apply {
                         setTextColor(COLOR_TEXT_PRIMARY)
                         textSize = 13.5f
+                        addSwatch(position)
                     }
 
                 override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
@@ -435,6 +505,7 @@ class SetupActivity : Activity() {
                         setBackgroundColor(COLOR_CARD)
                         setTextColor(COLOR_TEXT_PRIMARY)
                         textSize = 13.5f
+                        addSwatch(position)
                         setPadding(dp(14), dp(12), dp(14), dp(12))
                     }
             }

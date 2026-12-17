@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.SoundPool
 import android.os.Handler
 import android.os.Build
 import android.os.Looper
@@ -27,6 +29,15 @@ internal class KeyPreviewView(context: Context) : View(context) {
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 30f, resources.displayMetrics)
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+
+    fun style(theme: KeyboardTheme) {
+        textPaint.color = if (theme != KeyboardTheme.GRAPHITE) theme.accentInk else Color.WHITE
+        textPaint.typeface = if (theme.retro) Typeface.MONOSPACE else Typeface.DEFAULT_BOLD
+        val badge = background as GradientDrawable
+        badge.setColor(if (theme != KeyboardTheme.GRAPHITE) theme.accent else Color.rgb(59, 70, 94))
+        badge.setStroke(resources.displayMetrics.density.toInt().coerceAtLeast(1),
+            if (theme != KeyboardTheme.GRAPHITE) theme.accentInk else Color.rgb(88, 104, 138))
     }
 
     var label: CharSequence = ""
@@ -67,7 +78,6 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
     interface Actions {
         fun onKey(spec: KeySpec)
         fun onSettings()
-        fun onSwitchKeyboard()
         fun onMic()
         fun onSuggestion(word: String) { }
     }
@@ -76,16 +86,22 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
         val shifted: Boolean,
         val capsLock: Boolean,
         val password: Boolean,
-        val recording: Boolean,
+        val phase: DictationPhase,
         val enter: String,
         val haptics: Boolean,
         val previews: Boolean,
         val split: String,
         val message: String,
+        val theme: KeyboardTheme = KeyboardTheme.GRAPHITE,
+        val tapFeel: TapFeel = TapFeel.STANDARD,
+        val clickVolume: Int = 0,
+        val showWaveform: Boolean = true,
+        val error: Boolean = false,
     )
     private val content = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val preview = KeyPreviewView(context)
     private val handler = Handler(Looper.getMainLooper())
+    private var previewOwner: KeyboardKeyView? = null
     private val hidePreview = Runnable { preview.visibility = View.INVISIBLE }
     private var state: State? = null
     private var status: TextView? = null
@@ -99,6 +115,46 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
     private val letterKeys = mutableListOf<KeyboardKeyView>()
     private var shiftKey: KeyboardKeyView? = null
     private var renderedWidth = -1
+    private var indicator: DictationIndicator? = null
+    private var sound: SoundPool? = null
+    private var sampleId = 0
+
+    private fun prepareSound() {
+        val current = state ?: return
+        if (current.password || current.clickVolume == 0) {
+            releaseSound()
+            return
+        }
+        if (sound != null || !isAttachedToWindow) return
+        val pool = SoundPool.Builder().setMaxStreams(4)
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()).build()
+        sound = pool
+        pool.setOnLoadCompleteListener { source, id, result ->
+            if (source === sound && result == 0) sampleId = id
+        }
+        pool.load(context, R.raw.mechanical_tap, 1)
+    }
+
+    private fun playTap() {
+        val current = state ?: return
+        if (current.password || current.phase != DictationPhase.IDLE || sampleId == 0) return
+        val volume = current.clickVolume / 100f
+        sound?.play(sampleId, volume, volume, 1, 0, 1f)
+    }
+
+    fun releaseSound() {
+        sound?.release()
+        sound = null
+        sampleId = 0
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        prepareSound()
+    }
+
     private var emojiPicker: EmojiPickerView? = null
 
     init {
@@ -121,10 +177,11 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
     }
 
     fun render(next: State) {
-        if (state?.page != next.page) {
-            handler.removeCallbacks(hidePreview); preview.visibility = View.INVISIBLE
-        }
+        clearPreview()
         state = next
+        setBackgroundColor(next.theme.tray)
+        preview.style(next.theme)
+        prepareSound()
         renderedWidth = width
         letterKeys.clear()
         suggestionChips.clear()
@@ -136,7 +193,7 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val split = KeyboardLayouts.shouldSplit(widthDp, landscape, next.split)
         val keyHeight = if (landscape && resources.configuration.screenHeightDp < 500) 44 else 50
-        val divider = View(context).apply { setBackgroundColor(Color.rgb(34, 38, 49)) }
+        val divider = View(context).apply { setBackgroundColor(if (next.theme.amoled) next.theme.tray else next.theme.modifier) }
         content.addView(divider, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
         val toolbar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -145,13 +202,15 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
         }
         content.addView(toolbar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46)))
         toolbar.addView(control("⋯", "Keyboard settings", next, KeyStyle.TOOLBAR) { actions.onSettings() }, weighted(0.95f))
-        toolbar.addView(control("🌐", "Switch keyboard", next, KeyStyle.TOOLBAR) { actions.onSwitchKeyboard() }, weighted(0.95f))
         val centerSlot = FrameLayout(context)
         status = TextView(context).apply {
-            text = next.message; textSize = 11.5f; setTextColor(Color.rgb(148, 158, 178))
+            text = next.message; textSize = 11.5f; setTextColor(next.theme.trayInk)
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(8), 0)
             maxLines = 2
         }.also { centerSlot.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
+        indicator = DictationIndicator(context, next.theme, next.showWaveform).also {
+            centerSlot.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
         inlineContainer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -172,6 +231,9 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
                 val chip = KeyboardKeyView(context).apply {
                     keyStyle = KeyStyle.TOOLBAR
                     textSize = 13f
+                    theme = next.theme
+                    tapFeel = next.tapFeel
+                    onSound = ::playTap
                     feedbackEnabled = next.haptics
                     visibility = View.INVISIBLE
                     setOnClickListener {
@@ -183,15 +245,10 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
                 addView(chip, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             }
         }.also { centerSlot.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
-        toolbar.addView(centerSlot, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 4f))
-        mic = control(
-            if (next.recording) "Stop" else "Mic",
-            "Start or stop dictation",
-            next,
-            if (next.recording) KeyStyle.MIC_ACTIVE else KeyStyle.MIC,
-        ) { actions.onMic() }.apply {
-            isEnabled = !next.password; alpha = if (next.password) 0.35f else 1f
-        }.also { toolbar.addView(it, weighted(1.35f)) }
+        toolbar.addView(centerSlot, weighted(4.95f))
+        mic = control("", "Start dictation", next, KeyStyle.MIC) { actions.onMic() }
+            .also { toolbar.addView(it, weighted(1.35f)) }
+        updateStatus(next.message, next.phase, next.error)
 
         if (next.page == KeyboardPage.EMOJI) {
             val picker = emojiPicker ?: EmojiPickerView(context).also { emojiPicker = it }
@@ -199,7 +256,8 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
             picker.emojiGridColumns = (widthDp / 44).coerceIn(7, 18)
             picker.emojiGridRows = 3.5f
             picker.setOnEmojiPickedListener {
-                if (next.haptics) picker.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                if (next.haptics) picker.performHapticFeedback(next.tapFeel.effect)
+                playTap()
                 actions.onKey(KeySpec(it.emoji))
             }
             content.addView(picker, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(keyHeight * 4)))
@@ -212,13 +270,24 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
         addRow(KeyboardLayouts.footer(next.page, next.enter, splitFooter), next, keyHeight, splitFooter, widthDp)
     }
 
-    fun updateStatus(message: String, recording: Boolean) {
-        if (state?.message != message) status?.text = message
-        if (state?.recording != recording) {
-            mic?.setText(if (recording) R.string.stop else R.string.mic)
-            mic?.keyStyle = if (recording) KeyStyle.MIC_ACTIVE else KeyStyle.MIC
+    fun updateLevel(level: Float) { indicator?.update(level) }
+
+    fun updateStatus(message: String, phase: DictationPhase, error: Boolean = false) {
+        val current = state ?: return
+        val active = phase != DictationPhase.IDLE
+        if (!active && status?.text != message) status?.text = message
+        state = current.copy(message = message, phase = phase, error = error)
+        mic?.apply {
+            keyStyle = if (active) KeyStyle.MIC_ACTIVE else KeyStyle.MIC
+            contentDescription = when (phase) {
+                DictationPhase.IDLE -> context.getString(R.string.mic)
+                DictationPhase.FINISHING -> "Finishing dictation"
+                else -> context.getString(R.string.stop)
+            }
+            isEnabled = !current.password && phase != DictationPhase.FINISHING
+            alpha = if (isEnabled) 1f else 0.35f
         }
-        state = state?.copy(message = message, recording = recording)
+        indicator?.show(phase)
         syncTopStripVisibility()
     }
 
@@ -243,10 +312,12 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
 
     /** Update the 3 pre-allocated suggestion chips without triggering a keyboard relayout. */
     fun updateSuggestions(words: List<String>) {
+        if (state?.error == true) state = state?.copy(error = false)
         hasSuggestions = words.isNotEmpty()
         for (i in suggestionChips.indices) {
             val chip = suggestionChips[i]
             val word = words.getOrNull(i).orEmpty()
+            if (chip.text != word) chip.cancelInteraction()
             chip.text = word
             chip.contentDescription = if (word.isNotEmpty()) "Insert $word" else ""
             val targetVis = if (word.isNotEmpty()) View.VISIBLE else View.INVISIBLE
@@ -256,12 +327,14 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
     }
 
     private fun syncTopStripVisibility() {
-        val inlineVis = if (hasInlineAutofill) View.VISIBLE else View.GONE
+        val active = state?.phase != DictationPhase.IDLE
+        val showInline = hasInlineAutofill && !active && state?.error != true
+        val inlineVis = if (showInline) View.VISIBLE else View.GONE
         if (inlineScroll?.visibility != inlineVis) inlineScroll?.visibility = inlineVis
-        val showSuggestions = !hasInlineAutofill && hasSuggestions && state?.recording != true
+        val showSuggestions = !hasInlineAutofill && hasSuggestions && !active
         val suggestionVis = if (showSuggestions) View.VISIBLE else View.INVISIBLE
         if (suggestionRow?.visibility != suggestionVis) suggestionRow?.visibility = suggestionVis
-        val statusVis = if (!hasInlineAutofill && !showSuggestions) View.VISIBLE else View.INVISIBLE
+        val statusVis = if (!active && !showInline && !showSuggestions) View.VISIBLE else View.INVISIBLE
         if (status?.visibility != statusVis) status?.visibility = statusVis
     }
 
@@ -288,9 +361,14 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
         }
     }
 
-    fun dismissFeedback() {
-        handler.removeCallbacksAndMessages(null)
+    private fun clearPreview() {
+        previewOwner = null
+        handler.removeCallbacks(hidePreview)
         preview.visibility = View.INVISIBLE
+    }
+
+    fun dismissFeedback() {
+        clearPreview()
         fun clear(view: View) {
             if (view is KeyboardKeyView) view.cancelInteraction()
             if (view is android.view.ViewGroup) for (i in 0 until view.childCount) clear(view.getChildAt(i))
@@ -304,8 +382,8 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
     }
 
     override fun onDetachedFromWindow() {
-        handler.removeCallbacksAndMessages(null)
-        preview.visibility = View.INVISIBLE
+        clearPreview()
+        releaseSound()
         super.onDetachedFromWindow()
     }
 
@@ -362,12 +440,13 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
         }
         if (spec.action == KeyAction.DELETE) key.onRepeat = { actions.onKey(spec) }
         if (spec.action == KeyAction.SPACE) {
-            key.textSize = 12f
+            key.textSize = if (state.theme.amoled) 15f else 12f
         }
         if (spec.action == KeyAction.TEXT && state.previews && !state.password) {
             key.onPreview = { view, visible ->
-                handler.removeCallbacks(hidePreview)
                 if (visible && isAttachedToWindow) {
+                    handler.removeCallbacks(hidePreview)
+                    previewOwner = view
                     var offsetX = 0f
                     var offsetY = 0f
                     var current: View? = view
@@ -380,7 +459,10 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
                     preview.translationX = (offsetX + view.width / 2f - dp(29)).coerceIn(0f, (width - dp(58)).coerceAtLeast(0).toFloat())
                     preview.translationY = (offsetY - dp(58)).coerceAtLeast(0f)
                     if (preview.visibility != View.VISIBLE) preview.visibility = View.VISIBLE
-                } else handler.postDelayed(hidePreview, 100)
+                } else if (previewOwner === view) {
+                    previewOwner = null
+                    handler.postDelayed(hidePreview, 40)
+                }
             }
         }
         return key
@@ -395,6 +477,9 @@ class KeyboardSurface(context: Context, private val actions: Actions) : FrameLay
     ) = KeyboardKeyView(context).apply {
         keyStyle = style
         text = label; textSize = if (label.length > 2) 13f else 20f
+        theme = state.theme
+        tapFeel = state.tapFeel
+        onSound = ::playTap
         feedbackEnabled = state.haptics
         contentDescription = description
         setOnClickListener { action() }

@@ -18,7 +18,6 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
-import android.view.inputmethod.InputMethodManager
 import android.widget.inline.InlinePresentationSpec
 import androidx.annotation.RequiresApi
 import androidx.autofill.inline.UiVersions
@@ -37,7 +36,7 @@ class SpeechKeyboardService : InputMethodService() {
     private var session: DictationSession? = null
     private var generation = 0L
     private var inlineGeneration = 0L
-    private var stopping = false
+    private var phase = DictationPhase.IDLE
     private var composing = ""
     private var composingStart = -1
     private var expectedSelection = -1
@@ -45,16 +44,42 @@ class SpeechKeyboardService : InputMethodService() {
     private var selectionEnd = -1
     private var segmentPrefix = ""
     private val currentWord = StringBuilder()
-    private val dictionary by lazy { WordDictionary(this) }
+    private val dictionary by lazy { DictionaryWorker.shared(this) }
+    private val settings by lazy { KeyboardSettings(this) }
+    private var suggestionsEnabled = false
+    private val preferencesChanged = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == "suggestions") {
+            suggestionsEnabled = settings.suggestions
+            clearWordBuffer()
+        }
+    }
+    private val dictionaryChanged: () -> Unit = { clearWordBuffer() }
+    private val pendingCarets = ArrayDeque<Int>()
+
+    override fun onCreate() {
+        super.onCreate()
+        suggestionsEnabled = settings.suggestions
+        settings.observe(preferencesChanged)
+        dictionary.onDictionaryChanged = dictionaryChanged
+    }
+
+    private fun canSuggest(): Boolean {
+        val info = editor ?: return false
+        return suggestionsEnabled && !password &&
+            info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS == 0
+    }
+
+    private fun learn(word: String) {
+        val info = editor ?: return
+        if (canSuggest() && (info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) == 0) {
+            dictionary.learn(word)
+        }
+    }
 
     override fun onCreateInputView(): View {
         return KeyboardSurface(this, object : KeyboardSurface.Actions {
             override fun onKey(spec: KeySpec) { handleKey(spec) }
             override fun onSettings() { cancelDictation(); openSettings() }
-            override fun onSwitchKeyboard() {
-                cancelDictation()
-                getSystemService(InputMethodManager::class.java).showInputMethodPicker()
-            }
             override fun onMic() { toggleMic() }
             override fun onSuggestion(word: String) { applySuggestion(word) }
         }).also { root = it; rebuild() }
@@ -82,6 +107,8 @@ class SpeechKeyboardService : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        clearWordBuffer()
+        dictionary.flush()
         cancelDictation(); root?.dismissFeedback()
         super.onFinishInputView(finishingInput)
     }
@@ -94,18 +121,33 @@ class SpeechKeyboardService : InputMethodService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         cancelDictation(); root?.dismissFeedback()
+        clearWordBuffer()
         super.onConfigurationChanged(newConfig)
         rebuild()
     }
 
     override fun onDestroy() {
         cancelDictation(); root?.dismissFeedback()
+        settings.stopObserving(preferencesChanged)
+        if (dictionary.onDictionaryChanged === dictionaryChanged) dictionary.onDictionaryChanged = null
+        clearWordBuffer()
+        dictionary.flush()
+        root?.releaseSound()
         super.onDestroy()
     }
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        // Editors can acknowledge several rapid commits in one selection update.
+        if (currentWord.isNotEmpty() || pendingCarets.isNotEmpty()) {
+            val index = pendingCarets.indexOf(newSelEnd)
+            if (newSelStart != newSelEnd || (index < 0 && newSelEnd != selectionEnd)) {
+                clearWordBuffer()
+            } else if (index >= 0) {
+                repeat(index + 1) { pendingCarets.removeFirst() }
+            }
+        }
         selectionStart = newSelStart
         selectionEnd = newSelEnd
         if (session != null && EditorPolicy.cursorLeftDictation(newSelStart, newSelEnd, expectedSelection, candidatesEnd)) {
@@ -115,22 +157,20 @@ class SpeechKeyboardService : InputMethodService() {
     }
 
     private fun rebuild() {
-        val settings = KeyboardSettings(this)
         val enter = if ((editor?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) "Enter"
             else EditorPolicy.actionLabel(editor?.imeOptions ?: 0)
         root?.render(KeyboardSurface.State(
-            page, shift, capsLock, password, session != null, enter,
+            page, shift, capsLock, password, phase, enter,
             settings.haptics, settings.previews, settings.splitLayout,
             when {
                 password -> "Password — typing only"
-                stopping -> "Finishing…"
-                session != null -> "Listening…"
                 page == KeyboardPage.NUMBERS -> "Numbers & punctuation · 1/3"
                 page == KeyboardPage.SYMBOLS -> "Symbols & currency · 2/3"
                 page == KeyboardPage.MATH -> "Mathematics · 3/3"
                 page == KeyboardPage.EMOJI -> "Emoji · hold for variants"
                 else -> "Hold a key for its symbol"
             },
+            settings.theme, settings.tapFeel, settings.clickVolume, settings.showWaveform,
         ))
     }
 
@@ -160,6 +200,7 @@ class SpeechKeyboardService : InputMethodService() {
     private fun type(value: String) {
         cancelDictationForEditing()
         if (currentInputConnection?.commitText(value, 1) != true) {
+            clearWordBuffer()
             setStatus("Tap a text field first")
             return
         }
@@ -178,6 +219,7 @@ class SpeechKeyboardService : InputMethodService() {
         if (hasSelection == true) {
             clearWordBuffer()
         } else if (currentWord.isNotEmpty()) {
+            expectCaret(-1)
             currentWord.deleteCharAt(currentWord.length - 1)
             refreshSuggestions()
         }
@@ -196,7 +238,10 @@ class SpeechKeyboardService : InputMethodService() {
 
     private fun toggleMic() {
         if (session != null) {
-            if (!stopping) { stopping = true; setStatus("Finishing…"); session?.stop() }
+            if (phase != DictationPhase.FINISHING) {
+                setPhase(DictationPhase.FINISHING)
+                session?.stop()
+            }
             return
         }
         if (password || !isInputViewShown) return
@@ -204,33 +249,34 @@ class SpeechKeyboardService : InputMethodService() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             setStatus("Allow microphone in Settings"); openSettings(); return
         }
-        val settings = KeyboardSettings(this)
-        val apiKey = try { settings.readApiKey() } catch (_: Exception) {
-            setStatus("Save your API key again in Settings"); return
-        }
-        if (apiKey.isBlank()) { setStatus("Add a Deepgram key in Settings"); openSettings(); return }
+        if (!settings.hasApiKey()) { setStatus("Add a Deepgram key in Settings"); openSettings(); return }
         if (selectionStart < 0) { setStatus("Tap the text field again before dictating"); return }
         // Avoid replacing a selection just by starting dictation.
-        if (!connection.getSelectedText(0).isNullOrEmpty()) {
+        if (selectionStart != selectionEnd || !connection.getSelectedText(0).isNullOrEmpty()) {
             setStatus("Place the cursor before dictating"); return
         }
+        clearWordBuffer()
         val token = ++generation
-        stopping = false
         expectedSelection = selectionStart
-        session = DictationSession(apiKey, settings.engine, object : DictationSession.Listener {
-            override fun onListening() { if (generation == token) setStatus("Listening… tap Stop to finish") }
+        session = DictationSession(settings::readApiKey, settings.engine, object : DictationSession.Listener {
+            override fun onListening() {
+                if (generation == token && phase == DictationPhase.CONNECTING) setPhase(DictationPhase.RECORDING)
+            }
+            override fun onLevel(level: Float) {
+                if (generation == token && phase == DictationPhase.RECORDING) root?.updateLevel(level)
+            }
             override fun onTranscript(event: TranscriptEvent) {
                 if (generation != token || !isInputViewShown) return
                 applyTranscript(event)
             }
             override fun onFinished(error: String?) {
                 if (generation != token) return
-                session = null; stopping = false
+                session = null; phase = DictationPhase.IDLE
                 finishComposition()
-                setStatus(error ?: "Ready — type or tap Mic")
+                setStatus(error ?: "", error != null)
             }
         })
-        setStatus("Connecting…")
+        setPhase(DictationPhase.CONNECTING)
         try { session?.start() } catch (_: Exception) {
             cancelDictation(); setStatus("Could not connect. Check your connection and settings.")
         }
@@ -264,14 +310,14 @@ class SpeechKeyboardService : InputMethodService() {
     }
 
     private fun cancelDictationForEditing() {
-        if (session != null || stopping || composing.isNotEmpty()) cancelDictation()
+        if (session != null || composing.isNotEmpty()) cancelDictation()
     }
 
     private fun cancelDictation() {
         generation++
-        session?.cancel(); session = null; stopping = false
+        session?.cancel(); session = null; phase = DictationPhase.IDLE
         finishComposition()
-        setStatus(if (password) "Password — typing only" else "Type or tap Mic")
+        setStatus(if (password) "Password — typing only" else "")
     }
 
     private fun openSettings() {
@@ -339,12 +385,19 @@ class SpeechKeyboardService : InputMethodService() {
     private fun applySuggestion(word: String) {
         cancelDictationForEditing()
         val connection = currentInputConnection ?: return
-        if (currentWord.isNotEmpty()) {
-            connection.deleteSurroundingText(currentWord.length, 0)
-        }
-        connection.commitText("$word ", 1)
-        if (!password) dictionary.recordWord(word)
+        val prefix = currentWord.toString()
         clearWordBuffer()
+        if (!canSuggest() || prefix.isEmpty() || selectionStart != selectionEnd ||
+            connection.getTextBeforeCursor(prefix.length, 0)?.toString() != prefix ||
+            !connection.getSelectedText(0).isNullOrEmpty()) return
+        connection.beginBatchEdit()
+        try {
+            if (!connection.deleteSurroundingText(prefix.length, 0)) return
+            if (!connection.commitText("$word ", 1)) return
+        } finally {
+            connection.endBatchEdit()
+        }
+        learn(word)
         if (shift && !capsLock) {
             shift = false
             root?.updateShift(shift, capsLock)
@@ -352,34 +405,49 @@ class SpeechKeyboardService : InputMethodService() {
     }
 
     private fun updateWordBufferOnType(value: String) {
-        if (password || !KeyboardSettings(this).suggestions) {
+        if (!canSuggest()) {
             clearWordBuffer()
             return
         }
+        expectCaret(value.length)
         if (value.length == 1 && (value[0].isLetter() || value[0] == '\'' || value[0] == '-')) {
-            if (currentWord.length < 40) currentWord.append(value)
+            if (currentWord.length >= 40) { clearWordBuffer(); return }
+            currentWord.append(value)
             refreshSuggestions()
         } else {
-            commitWordToDictionary()
+            commitWordToDictionary(keepCarets = true)
         }
     }
 
-    private fun commitWordToDictionary() {
-        if (!password && currentWord.length >= 2 && KeyboardSettings(this).suggestions) {
-            dictionary.recordWord(currentWord.toString())
-        }
-        clearWordBuffer()
+    private fun commitWordToDictionary(keepCarets: Boolean = false) {
+        if (currentWord.length >= 2) learn(currentWord.toString())
+        clearWordBuffer(keepCarets)
+    }
+
+    private fun expectCaret(delta: Int) {
+        val base = pendingCarets.lastOrNull() ?: minOf(selectionStart, selectionEnd)
+        if (pendingCarets.size >= 64) pendingCarets.removeFirst()
+        if (base >= 0) pendingCarets.addLast(base + delta)
     }
 
     private fun refreshSuggestions() {
-        if (password || currentWord.isEmpty() || !KeyboardSettings(this).suggestions) {
-            root?.updateSuggestions(emptyList())
+        root?.updateSuggestions(emptyList())
+        if (!canSuggest() || currentWord.isEmpty()) {
+            clearWordBuffer()
             return
         }
-        root?.updateSuggestions(dictionary.suggest(currentWord.toString(), limit = 3))
+        val prefix = currentWord.toString()
+        val field = editor
+        dictionary.search(prefix) { words ->
+            if (editor === field && canSuggest() && currentWord.toString() == prefix && isInputViewShown) {
+                root?.updateSuggestions(words)
+            }
+        }
     }
 
-    private fun clearWordBuffer() {
+    private fun clearWordBuffer(keepCarets: Boolean = false) {
+        if (!keepCarets) pendingCarets.clear()
+        dictionary.invalidate()
         currentWord.setLength(0)
         root?.updateSuggestions(emptyList())
     }
@@ -389,5 +457,12 @@ class SpeechKeyboardService : InputMethodService() {
         root?.clearInlineSuggestions()
     }
 
-    private fun setStatus(value: String) { root?.updateStatus(value, session != null) }
+    private fun setPhase(next: DictationPhase) {
+        phase = next
+        root?.updateStatus("", phase)
+    }
+
+    private fun setStatus(value: String, error: Boolean = false) {
+        root?.updateStatus(value, phase, error)
+    }
 }

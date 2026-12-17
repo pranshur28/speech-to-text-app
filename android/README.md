@@ -9,7 +9,7 @@ A native English QWERTY keyboard with optional Deepgram streaming dictation. And
 - AndroidX emoji picker with categories, locally saved recents, and long-press variants. Backspace removes complete emoji clusters.
 - URL/email characters including `.`, `/`, `@`, `:`, `-`, and `_`.
 - Enter or the destination field's Go/Search/Send/Next/Done action.
-- A globe button for returning to another installed keyboard.
+- Keyboard switching through Android’s system switcher or the setup screen.
 - Mic/Stop controls with Flux or Nova-3, using 16 kHz mono PCM over a secure WebSocket.
 - Partial transcripts use Android composing text; final phrases are committed in place.
 - Recording stops when typing begins, the cursor moves, the keyboard hides, the field changes, or configuration changes (including folding/rotation).
@@ -60,7 +60,7 @@ If multiple devices appear, add `-s DEVICE_SERIAL` before `install`.
 3. Tap **Enable keyboard in Android settings**, then enable **Speech Keyboard**. Android displays its standard third-party-keyboard warning.
 4. Tap **Choose keyboard** and select **Speech Keyboard**.
 5. Use the test field in the setup screen. Type first, then try Mic and Stop. No audio is recorded just by selecting the keyboard.
-6. Use the globe button to return to Samsung Keyboard or Gboard whenever needed.
+6. Use Android’s keyboard switcher below the keyboard or **Choose keyboard** in Speech Keyboard settings to return to Samsung Keyboard or Gboard.
 
 ## Physical-device checklist
 
@@ -73,6 +73,8 @@ If multiple devices appear, add `-s DEVICE_SERIAL` before `install`.
 - Install the update over the old APK and confirm **API key: saved** before testing the microphone.
 - Test ordinary typing with airplane mode enabled. Dictation needs internet access and Deepgram account credit.
 - Dictate multiple phrases; stop during speech; verify the final phrase is retained.
+- With a slow connection, tap Mic and immediately say “one two three”. Check that the waveform responds before the network is ready. Try stopping before connection and verify each word appears once. Repeat with both Flux and Nova-3.
+- Hide the keyboard or change fields before connection. Verify no buffered words appear later. Try airplane mode and verify the mic stops and a new tap is required.
 - Move the cursor or start typing during dictation. Verify late results do not change the new cursor position.
 - Hide/switch the keyboard, switch apps/fields, rotate, and fold/unfold during dictation. Verify the microphone indicator clears and no text leaks into another field.
 - Verify Mic is disabled in password fields and that no transcript/credential is written to logs.
@@ -83,6 +85,8 @@ If multiple devices appear, add `-s DEVICE_SERIAL` before `install`.
 ## Design
 
 `SpeechKeyboardService` owns editor state and the keyboard UI. `DictationSession` owns one audio/socket lifetime. Generation IDs discard callbacks from cancelled sessions. `DeepgramProtocol` normalizes provider events. `EditorPolicy` handles password/numeric fields and action labels. `SetupActivity` handles permissions, key entry, model choice, and keyboard setup.
+
+After the field, permission and saved-key checks, a Mic tap starts capture and connection setup in parallel. The waveform shows local input. While the WebSocket connects, the keyboard holds up to 10 seconds of mono 16 kHz PCM (320,000 bytes) in memory. It sends those samples first, then continues with live audio. No recording is written to disk. Stop releases the microphone and lets a pending connection finish sending the captured phrase. Hiding the keyboard, changing fields, cancelling or timing out discards unsent startup audio. There is no automatic retry or offline transcription.
 
 Audio goes directly from the phone to Deepgram only during an explicitly started session. The app sends no ordinary keystrokes or surrounding field text to Deepgram. Provisional text already inserted is kept if a session is interrupted; starting to type finalizes it before inserting your key.
 

@@ -14,6 +14,25 @@ import javax.crypto.spec.GCMParameterSpec
 class KeyboardSettings(context: Context) {
     private val prefs = context.getSharedPreferences("keyboard", Context.MODE_PRIVATE)
 
+    fun observe(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+
+    fun stopObserving(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) =
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+
+    var theme: KeyboardTheme
+        get() = KeyboardTheme.entries.firstOrNull { it.name == prefs.getString("theme", null) } ?: KeyboardTheme.GRAPHITE
+        set(value) { prefs.edit().putString("theme", value.name).apply() }
+    var tapFeel: TapFeel
+        get() = TapFeel.entries.firstOrNull { it.name == prefs.getString("tap_feel", null) } ?: TapFeel.STANDARD
+        set(value) { prefs.edit().putString("tap_feel", value.name).apply() }
+    var clickVolume: Int
+        get() = prefs.getInt("click_volume", 0).coerceIn(0, 100)
+        set(value) { prefs.edit().putInt("click_volume", value.coerceIn(0, 100)).apply() }
+    var showWaveform: Boolean
+        get() = prefs.getBoolean("show_meter", true)
+        set(value) { prefs.edit().putBoolean("show_meter", value).apply() }
+
     var haptics: Boolean
         get() = prefs.getBoolean("haptics", true)
         set(value) { prefs.edit().putBoolean("haptics", value).apply() }

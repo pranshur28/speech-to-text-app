@@ -75,14 +75,14 @@ class WordDictionary(private val prefs: SharedPreferences? = null) {
         return results
     }
 
-    fun recordWord(rawWord: String, weight: Int = 1) {
+    fun recordWord(rawWord: String, weight: Int = 1, persist: Boolean = true) {
         val word = rawWord.trim()
         if (!isValidWord(word)) return
         val existingKey = learned.keys.firstOrNull { it.equals(word, ignoreCase = true) }
         val key = existingKey ?: word
         learned[key] = (learned[key] ?: 0) + weight
         trimLearnedIfNeeded()
-        persistWords()
+        if (persist) persistWords()
     }
 
     fun addShortcut(shortcut: String, expansion: String) {
@@ -196,6 +196,12 @@ class WordDictionary(private val prefs: SharedPreferences? = null) {
         for ((k, v) in kept) learned[k] = v
     }
 
+    internal fun reload() {
+        learned.clear()
+        shortcuts.clear()
+        loadFromPrefs()
+    }
+
     private fun loadFromPrefs() {
         val store = prefs ?: return
         store.getString(KEY_WORDS, null)?.lineSequence()?.forEach { line ->
@@ -216,7 +222,7 @@ class WordDictionary(private val prefs: SharedPreferences? = null) {
         }
     }
 
-    private fun persistWords() {
+    internal fun persistWords() {
         val store = prefs ?: return
         val serialized = learned.entries.joinToString("\n") { "${it.key}\t${it.value}" }
         store.edit().putString(KEY_WORDS, serialized).apply()
